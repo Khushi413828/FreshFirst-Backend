@@ -6,6 +6,7 @@ from db import get_db_connection
 from datetime import datetime, date
 import os
 import math
+from decimal import Decimal, InvalidOperation
 
 app = Flask(__name__)
 
@@ -97,6 +98,7 @@ def get_product_details(cursor, product_id=None):
             p.category_id,
             c.category_name,
             p.quantity,
+            p.unit_price,
             p.unit,
             p.purchase_date,
             p.expiry_date,
@@ -137,7 +139,8 @@ def prepare_product(product):
     for field in (
         "storage_temperature",
         "min_storage_temp",
-        "max_storage_temp"
+        "max_storage_temp",
+        "unit_price"
     ):
         if product.get(field) is not None:
             product[field] = float(product[field])
@@ -163,6 +166,7 @@ def add_history(cursor, product_id, activity, details=""):
     )
 
 
+
 # --------------------------------------------------
 # PRODUCT VALIDATION
 # --------------------------------------------------
@@ -173,6 +177,7 @@ def parse_product_data(data):
     category_name = str(data.get("category", "")).strip()
 
     quantity_value = data.get("quantity")
+    unit_price_value = data.get("unitPrice", data.get("unit_price"))
     unit = str(data.get("unit", "kg")).strip() or "kg"
 
     purchase_date = data.get("purchaseDate") or None
@@ -239,10 +244,33 @@ def parse_product_data(data):
     else:
         temperature = None
 
+    # Unit price validation
+    if unit_price_value is not None and unit_price_value != "":
+        try:
+            unit_price = Decimal(str(unit_price_value).strip())
+
+            if (
+                not unit_price.is_finite()
+                or unit_price <= 0
+                or unit_price > Decimal("99999999.99")
+                or unit_price.as_tuple().exponent < -2
+            ):
+                raise ValueError
+
+            unit_price = unit_price.quantize(Decimal("0.01"))
+
+        except (InvalidOperation, ValueError, TypeError):
+            raise ValueError(
+                "Unit price must be greater than 0 and have up to 2 decimal places."
+            )
+    else:
+        unit_price = None
+
     return {
         "product_name": product_name,
         "category_name": category_name,
         "quantity": quantity,
+        "unit_price": unit_price,
         "unit": unit,
         "purchase_date": purchase_date,
         "expiry_date": expiry_date,
@@ -411,6 +439,7 @@ def logout():
     })
 
 
+
 # --------------------------------------------------
 # STOCK: ADD PRODUCT
 # --------------------------------------------------
@@ -423,10 +452,10 @@ def add_product():
     try:
         product = parse_product_data(data)
 
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as error:
         return jsonify({
             "status": "error",
-            "message": "Enter valid product details, quantity, dates and temperature."
+            "message": str(error)
         }), 400
 
     connection = get_db_connection()
@@ -466,18 +495,20 @@ def add_product():
                 product_name,
                 category_id,
                 quantity,
+                unit_price,
                 unit,
                 purchase_date,
                 expiry_date,
                 storage_temperature,
                 created_by
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 product["product_name"],
                 category["category_id"],
                 product["quantity"],
+                product["unit_price"],
                 product["unit"],
                 product["purchase_date"],
                 product["expiry_date"],
@@ -510,7 +541,6 @@ def add_product():
             cursor.close()
 
         connection.close()
-
 
 # --------------------------------------------------
 # STOCK: VIEW ACTIVE PRODUCTS
@@ -557,6 +587,7 @@ def get_products():
         connection.close()
 
 
+
 # --------------------------------------------------
 # STOCK: UPDATE PRODUCT
 # --------------------------------------------------
@@ -581,7 +612,7 @@ def update_product(product_id):
 
         cursor.execute(
             """
-            SELECT product_name, category_id, quantity, unit,
+            SELECT product_name, category_id, quantity, unit_price, unit,
                    purchase_date, expiry_date, storage_temperature
             FROM products
             WHERE product_id = %s AND is_active = 1
@@ -624,6 +655,9 @@ def update_product(product_id):
             "quantity": data.get(
                 "quantity", old["quantity"]
             ),
+            "unitPrice": data.get(
+                "unitPrice", data.get("unit_price", old["unit_price"])
+            ),
             "unit": data.get(
                 "unit", old["unit"]
             ),
@@ -644,10 +678,10 @@ def update_product(product_id):
         try:
             product = parse_product_data(merged)
 
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as error:
             return jsonify({
                 "status": "error",
-                "message": "Invalid product details. Check quantity, dates and temperature."
+                "message": str(error)
             }), 400
 
         cursor.execute(
@@ -673,6 +707,7 @@ def update_product(product_id):
             SET product_name = %s,
                 category_id = %s,
                 quantity = %s,
+                unit_price = %s,
                 unit = %s,
                 purchase_date = %s,
                 expiry_date = %s,
@@ -683,6 +718,7 @@ def update_product(product_id):
                 product["product_name"],
                 category["category_id"],
                 product["quantity"],
+                product["unit_price"],
                 product["unit"],
                 product["purchase_date"],
                 product["expiry_date"],
@@ -775,6 +811,82 @@ def archive_product(product_id):
 
         connection.close()
 
+
+# --------------------------------------------------
+# CATEGORY VALIDATION
+# --------------------------------------------------
+
+def parse_category_data(data, existing=None):
+    existing = existing or {}
+
+    name = str(
+        data.get("category_name",
+        data.get("categoryName", existing.get("category_name", "")))
+    ).strip()
+
+    min_temperature = data.get(
+        "min_storage_temp",
+        data.get("minStorageTemp", existing.get("min_storage_temp"))
+    )
+
+    max_temperature = data.get(
+        "max_storage_temp",
+        data.get("maxStorageTemp", existing.get("max_storage_temp"))
+    )
+
+    near_expiry_days = data.get(
+        "near_expiry_days",
+        data.get("nearExpiryDays", existing.get("near_expiry_days"))
+    )
+
+    image_path = data.get(
+        "image_path",
+        data.get("imagePath", existing.get("image_path"))
+    )
+
+    if not name or len(name) > 60:
+        raise ValueError("Enter a valid category name.")
+
+    try:
+        min_temperature = float(min_temperature)
+        max_temperature = float(max_temperature)
+
+        if (
+            not math.isfinite(min_temperature)
+            or not math.isfinite(max_temperature)
+            or min_temperature < -50
+            or max_temperature > 100
+            or min_temperature > max_temperature
+        ):
+            raise ValueError
+
+    except (ValueError, TypeError):
+        raise ValueError("Enter valid temperature limits.")
+
+    try:
+        if isinstance(near_expiry_days, bool):
+            raise ValueError
+
+        days = int(near_expiry_days)
+
+        if str(near_expiry_days).strip() != str(days) or days < 0:
+            raise ValueError
+
+    except (ValueError, TypeError):
+        raise ValueError("Near expiry days must be a non-negative whole number.")
+
+    if image_path is not None:
+        image_path = str(image_path).strip() or None
+
+    return {
+        "category_name": name,
+        "min_storage_temp": min_temperature,
+        "max_storage_temp": max_temperature,
+        "near_expiry_days": days,
+        "image_path": image_path
+    }
+
+
 # --------------------------------------------------
 # CATEGORIES: VIEW
 # --------------------------------------------------
@@ -795,28 +907,30 @@ def get_categories():
     try:
         cursor = connection.cursor(dictionary=True)
 
-        cursor.execute(
-            """
+        cursor.execute("""
             SELECT
                 category_id,
                 category_name,
+                image_path,
                 min_storage_temp,
                 max_storage_temp,
                 near_expiry_days
             FROM categories
             ORDER BY category_name
-            """
-        )
+        """)
 
         categories = cursor.fetchall()
 
         for category in categories:
-            category["min_storage_temp"] = float(
-                category["min_storage_temp"]
-            )
-            category["max_storage_temp"] = float(
-                category["max_storage_temp"]
-            )
+            if category["min_storage_temp"] is not None:
+                category["min_storage_temp"] = float(
+                    category["min_storage_temp"]
+                )
+
+            if category["max_storage_temp"] is not None:
+                category["max_storage_temp"] = float(
+                    category["max_storage_temp"]
+                )
 
         return jsonify({
             "status": "success",
@@ -847,50 +961,13 @@ def get_categories():
 def add_category():
     data = request.get_json(silent=True) or {}
 
-    name = str(data.get("categoryName", "")).strip()
-
-    min_temperature = data.get("minStorageTemp")
-    max_temperature = data.get("maxStorageTemp")
-
-    # Support the existing frontend format.
-    if min_temperature is None and max_temperature is None:
-        old_temperature = data.get("storageTemperature")
-        min_temperature = old_temperature
-        max_temperature = old_temperature
-
-    if (
-        not name
-        or min_temperature is None
-        or max_temperature is None
-    ):
-        return jsonify({
-            "status": "error",
-            "message": "Category name and temperature limits are required."
-        }), 400
-
-    if len(name) > 60:
-        return jsonify({
-            "status": "error",
-            "message": "Category name is too long."
-        }), 400
-
     try:
-        min_temperature = float(min_temperature)
-        max_temperature = float(max_temperature)
+        category = parse_category_data(data)
 
-        if (
-            not math.isfinite(min_temperature)
-            or not math.isfinite(max_temperature)
-            or min_temperature < -50
-            or max_temperature > 100
-            or min_temperature > max_temperature
-        ):
-            raise ValueError
-
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as error:
         return jsonify({
             "status": "error",
-            "message": "Enter valid temperature limits. Minimum cannot exceed maximum."
+            "message": str(error)
         }), 400
 
     connection = get_db_connection()
@@ -906,22 +983,22 @@ def add_category():
     try:
         cursor = connection.cursor()
 
-        cursor.execute(
-            """
-            INSERT INTO categories
-            (
+        cursor.execute("""
+            INSERT INTO categories (
                 category_name,
                 min_storage_temp,
-                max_storage_temp
+                max_storage_temp,
+                near_expiry_days,
+                image_path
             )
-            VALUES (%s, %s, %s)
-            """,
-            (
-                name,
-                min_temperature,
-                max_temperature
-            )
-        )
+            VALUES (%s, %s, %s, %s, %s)
+        """, (
+            category["category_name"],
+            category["min_storage_temp"],
+            category["max_storage_temp"],
+            category["near_expiry_days"],
+            category["image_path"]
+        ))
 
         category_id = cursor.lastrowid
 
@@ -941,6 +1018,99 @@ def add_category():
             "status": "error",
             "message": "Unable to add category. It may already exist."
         }), 400
+
+    finally:
+        if cursor:
+            cursor.close()
+
+        connection.close()
+
+
+# --------------------------------------------------
+# CATEGORIES: UPDATE
+# --------------------------------------------------
+
+@app.route("/api/categories/<int:category_id>", methods=["PUT"])
+@admin_required
+def update_category(category_id):
+    data = request.get_json(silent=True) or {}
+
+    connection = get_db_connection()
+
+    if not connection:
+        return jsonify({
+            "status": "error",
+            "message": "Database connection failed."
+        }), 500
+
+    cursor = None
+
+    try:
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                category_id,
+                category_name,
+                min_storage_temp,
+                max_storage_temp,
+                near_expiry_days,
+                image_path
+            FROM categories
+            WHERE category_id = %s
+        """, (category_id,))
+
+        existing = cursor.fetchone()
+
+        if not existing:
+            return jsonify({
+                "status": "error",
+                "message": "Category not found."
+            }), 404
+
+        try:
+            category = parse_category_data(data, existing)
+
+        except (ValueError, TypeError) as error:
+            return jsonify({
+                "status": "error",
+                "message": str(error)
+            }), 400
+
+        cursor.execute("""
+            UPDATE categories
+            SET
+                category_name = %s,
+                min_storage_temp = %s,
+                max_storage_temp = %s,
+                near_expiry_days = %s,
+                image_path = %s
+            WHERE category_id = %s
+        """, (
+            category["category_name"],
+            category["min_storage_temp"],
+            category["max_storage_temp"],
+            category["near_expiry_days"],
+            category["image_path"],
+            category_id
+        ))
+
+        connection.commit()
+
+        return jsonify({
+            "status": "success",
+            "message": "Category updated successfully!",
+            "category_id": category_id
+        })
+
+    except Exception as error:
+        connection.rollback()
+        print("Update Category Error:", error)
+
+        return jsonify({
+            "status": "error",
+            "message": "Unable to update category."
+        }), 500
 
     finally:
         if cursor:
